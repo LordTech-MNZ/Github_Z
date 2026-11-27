@@ -14,7 +14,9 @@ class ApiException(val code: Int, message: String) : Exception(message)
 
 data class TreeEntry(val path: String, val sha: String)
 
-/** Cliente mínimo de la Git Data API de GitHub (llamadas bloqueantes: usar fuera del hilo principal). */
+data class RepoInfo(val fullName: String, val isPrivate: Boolean, val defaultBranch: String)
+
+/** Cliente mínimo de la API de GitHub (llamadas bloqueantes: usar fuera del hilo principal). */
 class GitHubApi(private val token: String) {
 
     private val client = OkHttpClient.Builder()
@@ -28,6 +30,35 @@ class GitHubApi(private val token: String) {
 
     fun getUserLogin(): String =
         request("GET", "$base/user").getString("login")
+
+    /** Repositorios donde el usuario puede escribir (propios, colaborador u organización). */
+    fun listRepos(): List<RepoInfo> {
+        val result = mutableListOf<RepoInfo>()
+        for (page in 1..10) {
+            val text = requestText(
+                "GET",
+                "$base/user/repos?per_page=100&page=$page&sort=pushed" +
+                    "&affiliation=owner,collaborator,organization_member",
+                null
+            )
+            val array = JSONArray(text)
+            for (i in 0 until array.length()) {
+                val o = array.getJSONObject(i)
+                if (o.optBoolean("archived", false)) continue
+                val perms = o.optJSONObject("permissions")
+                if (perms != null && !perms.optBoolean("push", false)) continue
+                result.add(
+                    RepoInfo(
+                        fullName = o.getString("full_name"),
+                        isPrivate = o.optBoolean("private", false),
+                        defaultBranch = o.optString("default_branch", "main")
+                    )
+                )
+            }
+            if (array.length() < 100) break
+        }
+        return result
+    }
 
     fun getDefaultBranch(owner: String, repo: String): String =
         request("GET", "$base/repos/$owner/$repo").optString("default_branch", "main")
@@ -92,6 +123,11 @@ class GitHubApi(private val token: String) {
     }
 
     private fun request(method: String, url: String, body: JSONObject? = null): JSONObject {
+        val text = requestText(method, url, body)
+        return if (text.isBlank()) JSONObject() else JSONObject(text)
+    }
+
+    private fun requestText(method: String, url: String, body: JSONObject?): String {
         var attempt = 0
         while (true) {
             attempt++
@@ -114,7 +150,7 @@ class GitHubApi(private val token: String) {
                 client.newCall(builder.build()).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
-                        return if (text.isBlank()) JSONObject() else JSONObject(text)
+                        return text
                     }
                     failure = ApiException(resp.code, describeError(resp.code, text))
                 }
@@ -123,7 +159,8 @@ class GitHubApi(private val token: String) {
             }
 
             val f = failure ?: throw IllegalStateException("Respuesta inesperada de GitHub")
-            val rateLimited = f.code == 429 || (f.code == 403 && (f.message ?: "").contains("rate limit", ignoreCase = true))
+            val rateLimited = f.code == 429 ||
+                (f.code == 403 && (f.message ?: "").contains("rate limit", ignoreCase = true))
             val retryable = f.code == -1 || rateLimited || f.code in 500..599
             if (!retryable || attempt >= 4) throw f
             Thread.sleep((if (rateLimited) 20_000L else 1_500L) * attempt)
@@ -137,9 +174,9 @@ class GitHubApi(private val token: String) {
             ""
         }
         val hint = when (code) {
-            401 -> "Token inválido o expirado."
-            403 -> "Sin permisos (el token necesita acceso de escritura a \"Contents\") o límite de uso alcanzado."
-            404 -> "No encontrado: revisa el nombre del repositorio y que el token tenga acceso a él."
+            401 -> "Tu sesión no es válida o expiró."
+            403 -> "Sin permisos de escritura sobre este repositorio, o límite de uso alcanzado."
+            404 -> "No encontrado: revisa el repositorio y que tu cuenta tenga acceso a él."
             409 -> "Conflicto (¿repositorio vacío?)."
             422 -> "GitHub rechazó los datos (¿la rama cambió mientras subías?)."
             else -> ""

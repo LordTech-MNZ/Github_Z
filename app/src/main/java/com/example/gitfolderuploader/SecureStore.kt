@@ -5,7 +5,7 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
-/** Guarda el token y el último repositorio de forma cifrada. Si el cifrado falla, no se guarda nada. */
+/** Guarda la sesión (token, usuario, último repo) de forma cifrada. Si el cifrado falla, no se guarda nada. */
 class SecureStore(context: Context) {
 
     private val prefs: SharedPreferences? = try {
@@ -29,13 +29,19 @@ class SecureStore(context: Context) {
             prefs?.edit()?.putString("token", value)?.apply()
         }
 
+    var login: String
+        get() = prefs?.getString("login", "") ?: ""
+        set(value) {
+            prefs?.edit()?.putString("login", value)?.apply()
+        }
+
     var repo: String
         get() = prefs?.getString("repo", "") ?: ""
         set(value) {
             prefs?.edit()?.putString("repo", value)?.apply()
         }
 
-    fun clearToken() {
-        prefs?.edit()?.remove("token")?.apply()
+    fun clearSession() {
+        prefs?.edit()?.clear()?.apply()
     }
 }

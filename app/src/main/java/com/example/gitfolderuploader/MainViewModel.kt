@@ -12,15 +12,37 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+sealed interface LoginState {
+    data object LoggedOut : LoginState
+    data object Requesting : LoginState
+    data class Waiting(val userCode: String, val verificationUri: String) : LoginState
+    data object LoggedIn : LoginState
+}
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val store = SecureStore(app)
 
+    // Sesión
     var token by mutableStateOf(store.token)
+    var userLogin by mutableStateOf(store.login)
+    var loginState by mutableStateOf<LoginState>(
+        if (store.token.isNotBlank()) LoginState.LoggedIn else LoginState.LoggedOut
+    )
+    var loginError by mutableStateOf("")
+
+    // Repositorios
+    var repos by mutableStateOf<List<RepoInfo>>(emptyList())
+    var reposLoading by mutableStateOf(false)
+    var repoError by mutableStateOf("")
     var repo by mutableStateOf(store.repo)
+
+    // Subida
     var branch by mutableStateOf("")
     var destFolder by mutableStateOf("")
     var commitMessage by mutableStateOf("Subir carpeta desde Android")
@@ -32,6 +54,91 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val log = mutableStateListOf<String>()
 
     private var job: Job? = null
+    private var loginJob: Job? = null
+
+    init {
+        if (token.isNotBlank()) loadRepos()
+    }
+
+    // ---------- Inicio de sesión ----------
+
+    fun startLogin() {
+        if (loginState != LoginState.LoggedOut) return
+        loginError = ""
+        loginState = LoginState.Requesting
+        loginJob = viewModelScope.launch {
+            try {
+                val device = withContext(Dispatchers.IO) { GitHubAuth.requestDeviceCode() }
+                loginState = LoginState.Waiting(device.userCode, device.verificationUri)
+                val newToken = GitHubAuth.pollForToken(device)
+                val login = withContext(Dispatchers.IO) { GitHubApi(newToken).getUserLogin() }
+                store.token = newToken
+                store.login = login
+                token = newToken
+                userLogin = login
+                loginState = LoginState.LoggedIn
+                loadRepos()
+            } catch (e: CancellationException) {
+                loginState = LoginState.LoggedOut
+                throw e
+            } catch (e: Exception) {
+                loginError = e.message ?: "No se pudo iniciar sesión."
+                loginState = LoginState.LoggedOut
+            }
+        }
+    }
+
+    fun cancelLogin() {
+        loginJob?.cancel()
+    }
+
+    fun logout() {
+        loginJob?.cancel()
+        job?.cancel()
+        store.clearSession()
+        token = ""
+        userLogin = ""
+        repos = emptyList()
+        repo = ""
+        status = ""
+        log.clear()
+        loginState = LoginState.LoggedOut
+    }
+
+    // ---------- Repositorios ----------
+
+    fun loadRepos() {
+        val currentToken = token
+        if (currentToken.isBlank() || reposLoading) return
+        reposLoading = true
+        repoError = ""
+        viewModelScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { GitHubApi(currentToken).listRepos() }
+                repos = list
+                if (repo.isNotEmpty() && list.none { it.fullName == repo }) repo = ""
+            } catch (e: ApiException) {
+                if (e.code == 401) {
+                    logout()
+                    loginError = "Tu sesión expiró. Inicia sesión de nuevo."
+                } else {
+                    repoError = e.message ?: "No se pudieron cargar los repositorios."
+                }
+            } catch (e: Exception) {
+                repoError = e.message ?: "No se pudieron cargar los repositorios."
+            } finally {
+                reposLoading = false
+            }
+        }
+    }
+
+    fun selectRepo(info: RepoInfo) {
+        repo = info.fullName
+        branch = ""
+        store.repo = info.fullName
+    }
+
+    // ---------- Subida ----------
 
     fun onFolderPicked(uri: Uri) {
         try {
@@ -47,11 +154,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         status = "Carpeta seleccionada: $folderName"
     }
 
-    fun forgetToken() {
-        store.clearToken()
-        token = ""
-    }
-
     fun cancel() {
         job?.cancel()
     }
@@ -64,18 +166,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (token.isBlank()) {
-            status = "Falta el token de GitHub."
+            status = "Inicia sesión primero."
             return
         }
-        val cleanRepo = normalizeRepo(repo)
-        if (cleanRepo == null) {
-            status = "El repositorio debe tener el formato usuario/repositorio."
+        val chosenRepo = repo
+        if (!chosenRepo.contains("/")) {
+            status = "Elige un repositorio."
             return
         }
 
-        val cleanToken = token.trim()
-        store.token = cleanToken
-        store.repo = cleanRepo
+        val currentToken = token
         uploading = true
         progress = 0f
         log.clear()
@@ -83,11 +183,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         job = viewModelScope.launch {
             try {
-                val api = GitHubApi(cleanToken)
+                val api = GitHubApi(currentToken)
                 val uploader = FolderUploader(getApplication<Application>(), api)
                 val result = uploader.upload(
                     treeUri = uri,
-                    repoFull = cleanRepo,
+                    repoFull = chosenRepo,
                     branchInput = branch.trim(),
                     destFolder = destFolder,
                     message = commitMessage.ifBlank { "Subir carpeta desde Android" }
@@ -112,14 +212,5 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 uploading = false
             }
         }
-    }
-
-    private fun normalizeRepo(input: String): String? {
-        val s = input.trim()
-            .removePrefix("https://github.com/")
-            .removePrefix("http://github.com/")
-            .removeSuffix("/")
-            .removeSuffix(".git")
-        return if (Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").matches(s)) s else null
     }
 }
