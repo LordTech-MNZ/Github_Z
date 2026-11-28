@@ -23,6 +23,19 @@ class FolderUploader(private val context: Context, private val api: GitHubApi) {
         /** Límite por archivo para evitar quedarse sin memoria en el teléfono. */
         const val MAX_FILE_BYTES = 20L * 1024 * 1024
         private const val TREE_CHUNK = 300
+        private const val WORKFLOW_HINT =
+            "Tu carpeta incluye archivos de .github/workflows. Para subirlos la app necesita " +
+                "el permiso \"workflow\": cierra sesión, inicia sesión de nuevo y autoriza otra vez."
+    }
+
+    /** Ejecuta un paso y, si GitHub responde con error, indica en cuál paso ocurrió. */
+    private inline fun <T> step(name: String, extraHint: String? = null, block: () -> T): T {
+        try {
+            return block()
+        } catch (e: ApiException) {
+            val extra = if (extraHint != null && (e.code == 404 || e.code == 403)) "\n$extraHint" else ""
+            throw ApiException(e.code, "Paso: $name\n${e.message}$extra")
+        }
     }
 
     suspend fun upload(
@@ -44,9 +57,11 @@ class FolderUploader(private val context: Context, private val api: GitHubApi) {
         val files = collect(root)
         if (files.isEmpty()) throw IllegalStateException("La carpeta no contiene archivos.")
 
-        val branch = branchInput.ifBlank { api.getDefaultBranch(owner, repo) }
-        val headSha = api.getBranchHeadSha(owner, repo, branch)
-        val baseTree = api.getCommitTreeSha(owner, repo, headSha)
+        val branch = branchInput.ifBlank {
+            step("Leer el repositorio") { api.getDefaultBranch(owner, repo) }
+        }
+        val headSha = step("Leer la rama \"$branch\"") { api.getBranchHeadSha(owner, repo, branch) }
+        val baseTree = step("Leer el último commit") { api.getCommitTreeSha(owner, repo, headSha) }
 
         val cleanDest = destFolder.trim().trim('/')
         val prefix = if (cleanDest.isEmpty()) "" else "$cleanDest/"
@@ -76,17 +91,24 @@ class FolderUploader(private val context: Context, private val api: GitHubApi) {
                 skipped.add("${f.relPath} (supera 20 MB)")
                 continue
             }
-            val blobSha = api.createBlob(owner, repo, bytes)
+            val blobSha = step("Subir el archivo \"${f.relPath}\"") { api.createBlob(owner, repo, bytes) }
             entries.add(TreeEntry(prefix + f.relPath, blobSha))
         }
 
         if (entries.isEmpty()) throw IllegalStateException("No se pudo subir ningún archivo.")
 
+        val hasWorkflows = entries.any {
+            it.path.startsWith(".github/workflows/") || it.path.contains("/.github/workflows/")
+        }
+        val hint: String? = if (hasWorkflows) WORKFLOW_HINT else null
+
         var currentTree = baseTree
         for (chunk in entries.chunked(TREE_CHUNK)) {
             currentCoroutineContext().ensureActive()
             onProgress(files.size, files.size, "Armando el árbol de archivos…")
-            currentTree = api.createTree(owner, repo, currentTree, chunk)
+            currentTree = step("Crear el árbol de archivos", hint) {
+                api.createTree(owner, repo, currentTree, chunk)
+            }
         }
 
         if (currentTree == baseTree) {
@@ -95,8 +117,12 @@ class FolderUploader(private val context: Context, private val api: GitHubApi) {
 
         currentCoroutineContext().ensureActive()
         onProgress(files.size, files.size, "Creando commit…")
-        val commitSha = api.createCommit(owner, repo, message, currentTree, headSha)
-        api.updateRef(owner, repo, branch, commitSha)
+        val commitSha = step("Crear el commit", hint) {
+            api.createCommit(owner, repo, message, currentTree, headSha)
+        }
+        step("Actualizar la rama \"$branch\"", hint) {
+            api.updateRef(owner, repo, branch, commitSha)
+        }
 
         onProgress(files.size, files.size, "Listo")
         UploadResult(

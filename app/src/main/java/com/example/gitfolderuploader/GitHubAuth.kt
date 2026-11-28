@@ -22,7 +22,7 @@ data class DeviceCode(
 object GitHubAuth {
 
     const val CLIENT_ID = "Ov23liymT9Val5gv0lWT"
-    private const val SCOPE = "repo"
+    private const val SCOPE = "repo workflow"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
